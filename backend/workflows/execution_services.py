@@ -135,7 +135,7 @@ class ExecutionServices:
     def check(self,id):
         if self.stopping:raise GeoError('INTERRUPTED','服务关闭，执行等待中断')
         if self.get(id)['status'] in TERMINAL:raise GeoError('EXECUTION_STOPPED','执行已经结束')
-    def create(self,body,parent_id=None):
+    def create(self,body,parent_id=None,frozen_plan=None):
         if not isinstance(body,dict) or set(body)-{'question','context','request_id'}:raise GeoError('INVALID_EXECUTION','执行请求字段不支持',400)
         text=body.get('question');context=body.get('context',{});request_id=body.get('request_id')
         if not isinstance(text,str) or not text.strip() or len(text)>4000:raise GeoError('INVALID_EXECUTION','问题须为1–4000字符的文本',400)
@@ -153,6 +153,11 @@ class ExecutionServices:
                     return old
             if sum(j['status'] not in TERMINAL for j in self.list())>=12:raise GeoError('EXECUTION_BUSY','本机执行队列已满，请稍后重试',429)
             job={'id':uid('execution'),'question':text.strip(),'context':copy.deepcopy(context),'request_id':request_id,'request_hash':request_hash,'parent_execution_id':parent_id,'status':'queued','progress':0,'message':'已接收业务问题，等待规划真实工具','plan_ref':None,'plan_snapshot':None,'steps':[{'id':'plan','name':'理解需求并冻结执行输入','status':'pending'},{'id':'tool','name':'调用真实数据与算法工具','status':'pending'},{'id':'collect','name':'校验质量、GIS与来源归档','status':'pending'}],'tool_calls':[],'child_steps':[],'logs':[{'time':now(),'message':'执行请求已持久化；尚未运行任何工具'}],'binding':None,'result_ref':None,'result':None,'summary':None,'error':None,'created_at':now(),'updated_at':now()}
+            if frozen_plan is not None:
+                if not isinstance(frozen_plan,dict) or not frozen_plan.get('executable') or (frozen_plan.get('tool') or {}).get('id') not in TOOLS:
+                    raise GeoError('INVALID_APPROVED_PLAN','已确认计划没有登记的可执行工具',409)
+                job.update(plan_snapshot=copy.deepcopy(frozen_plan),plan_ref=frozen_plan.get('plan_ref'),intent=frozen_plan.get('intent'))
+                job['steps'][0].update(status='succeeded',finished_at=now(),output_summary={'已确认计划':True})
             self.store.save('execution',job)
         self.launch(job['id']);return job
     def launch(self,id):
@@ -305,8 +310,9 @@ class ExecutionServices:
         clarification='；'.join(list(dict.fromkeys(labels[k] for k in missing))+gaps)
         return {'version':VERSION,'question':question,'context':copy.deepcopy(context),'intent':intent,'status':'ready' if not missing and not gaps else 'needs_data','missing_fields':missing,'blocking_gaps':gaps,'clarification_message':clarification,'executable':not missing and not gaps,'force':any(w in question for w in ('重算','重跑','重新计算','重新统计')),'tool':{'id':tool,'version':TOOLS[tool]['version'],'inputs':inputs},'plan_ref':None,'source_snapshot':snapshot,'planner':'bounded_rules_no_general_llm'}
 
-    def prepare(self,question,context):
-        intent,state,message=question_route(question)
+    def prepare(self,question,context,allow_network=True):
+        routing_question=re.sub(r'当前(?:所选|选中(?:的)?)?图层','所选图层',question) if context.get('dataset_id') else question
+        intent,state,message=question_route(routing_question)
         if 'atlas_product_sha256' in context and (context.get('source_type')!='agriculture_atlas' or not context.get('source_task_id')):
             return {'intent':intent,'status':'needs_data','missing_fields':['source_type','source_task_id'],'blocking_gaps':['区域版本条件必须关联明确的区域成果类型和ID，不能忽略版本或读取其他来源。'],'executable':False}
         if 'atlas_product_sha256' in context and (not any(word in question for word in REGIONAL_REFERENCE) or is_recompute(question) or re.match(r'^(?:请|帮我|替我|麻烦)?\s*(?:计算|估算|分析|核算|统计)',question)):
@@ -333,7 +339,7 @@ class ExecutionServices:
             return {'version':VERSION,'question':question,'context':copy.deepcopy(context),'intent':intent,'status':'ready','missing_fields':[],'blocking_gaps':[],'executable':True,'force':False,'tool':{'id':'result_reference','version':TOOLS['result_reference']['version'],'inputs':{'execution_id':reference['id'],'operation':intent}},'plan_ref':reference.get('plan_ref'),'source_snapshot':{'reference_execution_id':reference['id'],'binding':reference['binding']},'planner':'bounded_rules_no_general_llm'}
         if context.get('dataset_id')=='xt-fixture':return {'intent':'user_vector_analysis','status':'unsupported','missing_fields':[],'blocking_gaps':['教学样例已移除，请上传实际业务数据后分析。'],'executable':False}
         from backend.agriculture.crop_reference_services import prepare_question as prepare_crop_reference
-        crop=prepare_crop_reference(self.store,question,context)
+        crop=prepare_crop_reference(self.store,question,context,allow_network=allow_network)
         if crop is not None:return crop
         series=prepare_series_read(self.store,question,context)
         if series is not None:return series
@@ -373,7 +379,7 @@ class ExecutionServices:
         if intent is None and state=='needs_data' and (spectral or any(w in question.lower() for w in ('植被','长势','光谱'))):intent='vegetation_change'
         force=any(w in question for w in ('重新核算','重新计算','重新统计','重算','重跑','再算一次'))
         missing=[];gaps=[];tool=None;inputs=None;plan_ref=None;source_snapshot=None
-        vector_words=any(w in question for w in ('导入','这个图层','所选数据','所选要素','这些点','这些要素','用户数据'))
+        vector_words=any(w in question for w in ('导入','这个图层','当前图层','所选图层','选中的图层','已选图层','所选数据','所选要素','这些点','这些要素','用户数据'))
         weather=any(w in question for w in ('天气','气温','降雨','降水'))
         discover=any(w in question.lower() for w in ('检索','搜索影像','找影像','找一下影像','有哪些影像','卫星目录','雷达目录','stac'))
         pure_weather=weather and not any(w in question for w in ('耕地','农田','面积','灾损','损失','分类','产量','淹水'))
@@ -596,6 +602,9 @@ class ExecutionServices:
                 block_message=plan.get('clarification_message') or '；'.join(plan.get('blocking_gaps',[])) or '该任务没有已实现的真实执行器'
                 def blocked(j):j.update(status='unsupported' if plan['status']=='unsupported' else 'needs_data',message=block_message,clarification={'missing_fields':plan.get('missing_fields',[]),'message':block_message},finished_at=now());j['logs'].append({'time':now(),'message':j['message']})
                 self.change(id,blocked);return
+            if plan.get('approved_input_versions'):
+                from backend.workflows.assistant_plans import validate_input_versions
+                validate_input_versions(self.store,plan['approved_input_versions'])
             self.check(id);tool=plan['tool']['id'];inputs=copy.deepcopy(plan['tool']['inputs']);job=self.get(id)
             if not job['tool_calls']:
                 def begin(j):j.update(status='running',message='正在调用真实工具：'+TOOLS[tool]['name']);j['steps'][1].update(status='running',started_at=now());j['tool_calls'].append({'id':uid('toolcall'),'tool_id':tool,'version':TOOLS[tool]['version'],'inputs':inputs,'status':'running','started_at':now(),'binding':None,'reused':False});j['logs'].append({'time':now(),'message':'调用固定工具 '+tool+'，没有执行任意HTTP合同'})

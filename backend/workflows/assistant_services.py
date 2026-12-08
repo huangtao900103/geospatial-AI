@@ -80,7 +80,7 @@ def route(question,hint=None):
         return 'cropland_delineation',None,None
     quality=any(w in q for w in ('来源','依据','准不准','准确','精度','误差','可信','口径','数据年份','数据准','准吗','官方的吗','官方数据吗','是不是官方','是否官方','市界年份','数据来自','数据是哪年','来自哪年','哪一年的数据','来自哪里','用的什么影像','什么影像'))
     if ('边界' in q or '市界' in q) and any(w in q for w in ('哪年','年份','来源','版本','2017','权威')):quality=True
-    platform=any(w in q for w in ('支持什么','支持哪些','提供什么','提供哪些','怎么用','能做什么','有什么能力','什么基线','什么数据基线'))
+    platform=any(w in q for w in ('支持什么','支持哪些','提供什么','提供哪些','怎么用','能做什么','可以做什么','有什么能力','什么基线','什么数据基线'))
     numeric_request=any(w in q for w in ('多少','几亩','几公顷','占比','比例','总量')) or (any(w in q for w in ('统计','计算','核算','估算','估计','查询')) and any(w in q for w in ('面积','亩','公顷')) and not any(w in q for w in ('方法','公式','原理')))
     quality_only=quality and not numeric_request
     download=any(w in q for w in ('下载','导出','导出文件'))
@@ -135,7 +135,7 @@ class AssistantServices:
             q=self.raw_get(id)
             if q['status']!='processing':return False
             fn(q);q['updated_at']=now();self.store.save('assistant_question',q);return True
-    def create(self,body,application_ref=None,workflow_ref=None):
+    def validate_request(self,body):
         if not isinstance(body,dict) or set(body)-{'question','capability_id','context','request_id'}:raise GeoError('INVALID_QUESTION','提问包含不支持字段',400)
         text=body.get('question')
         if not isinstance(text,str) or not text.strip() or len(text)>2000:raise GeoError('INVALID_QUESTION','问题须为1–2000字符的非空文本',400)
@@ -143,7 +143,7 @@ class AssistantServices:
         if hint is not None and (not isinstance(hint,str) or hint not in {c[0] for c in CAPABILITIES}|{'public_native_raster','weather','catalog_discovery','vector_analysis','user_vector_analysis'}):raise GeoError('INVALID_CAPABILITY','未知能力入口',400)
         context=body.get('context',{})
         if not isinstance(context,dict) or set(context)-{'reference_question_id','source_task_id','source_type','soil_ndvi','vegetation_ndvi','field','threshold','processing_algorithm','index_id','scene_limit','cloud','direction','min_patch_pixels','bbox','periods','period','dataset_id','region','clarification_of','reference_execution_id','source_id','observation_id','cropland_product','atlas_product_sha256'}:raise GeoError('INVALID_CONTEXT','问题上下文包含不支持字段',400)
-        for key in ('reference_question_id','source_task_id','source_type','field','processing_algorithm','index_id','direction','clarification_of','reference_execution_id','source_id','observation_id','cropland_product','atlas_product_sha256'):
+        for key in ('reference_question_id','source_task_id','source_type','dataset_id','region','field','processing_algorithm','index_id','direction','clarification_of','reference_execution_id','source_id','observation_id','cropland_product','atlas_product_sha256'):
             if key in context and (not isinstance(context[key],str) or not context[key] or len(context[key])>100):raise GeoError('INVALID_CONTEXT','引用ID格式无效',400)
         if 'atlas_product_sha256' in context and not re.fullmatch(r'[0-9a-f]{64}',context['atlas_product_sha256']):raise GeoError('INVALID_CONTEXT','区域成果版本须为64位小写SHA256',400)
         request_id=body.get('request_id')
@@ -153,6 +153,15 @@ class AssistantServices:
             if original['status']!='needs_data':raise GeoError('INVALID_CLARIFICATION','只能补充待完善业务条件的问题',409)
             if not text.strip().startswith(original['question']):raise GeoError('CLARIFICATION_CHANGED','补充请求必须保留原始业务问题',400)
             context={**original['context'],**context};context.pop('reference_question_id',None)
+        try:json.dumps(context,allow_nan=False)
+        except (ValueError,TypeError,OverflowError):raise GeoError('INVALID_CONTEXT','问题上下文必须为有限JSON值',400)
+        return text.strip(),hint,copy.deepcopy(context),request_id
+
+    def create(self,body,application_ref=None,workflow_ref=None,frozen_plan=None,approved_plan_id=None,approved_special=None):
+        text,hint,context,request_id=self.validate_request(body)
+        from backend.workflows.assistant_plans import planning_only
+        if frozen_plan is None and approved_plan_id is None and planning_only(text):
+            raise GeoError('PLAN_CONFIRMATION_REQUIRED','该请求仅生成方案，请先使用 /assistant/plans 预览，再明确确认执行。',409)
         request_input={'question':text.strip(),'capability_id':hint,'context':context}
         if application_ref is not None:request_input['application_ref']=application_ref
         request_hash=fingerprint(request_input)
@@ -161,6 +170,11 @@ class AssistantServices:
         q={'id':uid('question'),'question':text.strip(),'capability_id':intent,'intent':intent,'status':state or 'processing','progress':0,'message':message or '正在匹配真实数据与固定分析能力','context':copy.deepcopy(context),'parent_question_id':context.get('clarification_of') or context.get('reference_question_id'),'request_id':request_id,'request_hash':request_hash,'binding':None,'answer':None,'answer_snapshot':None,'logs':[{'time':now(),'message':message or '问题已记录；尚未生成分析答案'}],'created_at':now(),'updated_at':now()}
         if application_ref is not None:q['application_ref']=copy.deepcopy(application_ref)
         if workflow_ref is not None:q['workflow_ref']=copy.deepcopy(workflow_ref)
+        if approved_plan_id is not None:q['approved_plan_id']=approved_plan_id
+        if approved_special is not None:q['approved_special']=copy.deepcopy(approved_special)
+        if frozen_plan is not None:
+            q['execution_plan_snapshot']=copy.deepcopy(frozen_plan)
+            q['execution_input']={'question':text,'context':copy.deepcopy(context)}
         with self.store.lock:
             if self.stopping:raise GeoError('SERVICE_STOPPING','服务正在关闭',503)
             if request_id:
@@ -275,53 +289,73 @@ class AssistantServices:
         downloads.insert(0,{'label':'完整可复核成果包','url':'/api/results/landcover/'+task['id']+'/bundle.zip','type':'zip'})
         key=fingerprint({'base':base,'data_hash':p['classified_window_sha256']})
         return {'question_id':q['id'],'title':title,'summary':text,'metrics':metrics,'source_year':2021,'boundary_year':p['boundary_source'].get('boundary_year_represented',2017),'warnings':warnings,'chart':chart,'map_effect':effect,'result_ref':{'type':'landcover','task_id':task['id'],'url':prefix,'image_kind':image},'downloads':downloads,'detail_ref':prefix,'provenance':{'question_id':q['id'],'task_id':task['id'],'cache_key':key,'product':PRODUCT,'boundary_sha256':p['boundary_sha256'],'data_sha256':p['classified_window_sha256'],'method_version':METHOD_VERSION,'planner_mode':'bounded_rules_no_general_llm','result_created_at':task.get('finished_at'),'answer_created_at':now()}}
+    def prepare_reference_answer(self,q,referenced):
+        id=q.get('id','preview')
+        if referenced.get('status')!='answered' or not isinstance(referenced.get('answer'),dict):
+            return None,'原分析尚未形成完整答案，请等待完成后再查看来源或下载。'
+        original=referenced.get('context') or {};selected=q.get('context') or {}
+        extra={key:value for key,value in selected.items() if key!='reference_question_id'}
+        binding=referenced.get('binding') or {}
+        pairs={(original.get('source_type'),original.get('source_task_id')),(binding.get('type'),binding.get('task_id'))}
+        if any(key in extra for key in ('source_type','source_task_id')):
+            if (extra.pop('source_type',None),extra.pop('source_task_id',None)) not in pairs:
+                return None,'当前选择的来源与原分析不同，请确认要查看的原成果。'
+        expected=copy.deepcopy(original)
+        snapshot=referenced['answer'].get('workflow_snapshot') or {}
+        frozen=snapshot.get('plan_snapshot') or {}
+        source=(frozen.get('nodes') or [{}])[0]
+        source_plan=source.get('frozen_plan') or {};source_ref=source.get('frozen_source') or {}
+        if 'bbox' not in expected:expected['bbox']=source_ref.get('bbox') or (source_plan.get('aoi') or {}).get('bbox')
+        if 'period' not in expected and source_plan.get('periods',{}).get('after'):
+            start,end=source_plan['periods']['after'];expected['period']={'start':start,'end':end}
+        expected.update((frozen.get('frozen_request') or {}).get('parameters') or {})
+        if any(key not in expected or value!=expected[key] for key,value in extra.items()):
+            return None,'当前范围、日期或处理条件与原分析不同，请确认原条件后查看来源或下载。'
+        evidence=((snapshot.get('result') or {}).get('provenance') or {}).get('source_ref') or {}
+        actual=evidence.get('actual_dates') or (referenced['answer'].get('trend_diagnostics') or {}).get('actual_dates') or []
+        dates=[str(value)[:10] for value in (actual.values() if isinstance(actual,dict) else actual)]
+        years=re.findall(r'(?<!\d)((?:19|20|21)\d{2})(?!\d)',q['question'])
+        months=re.findall(r'(?:(\d{4})年\s*)?(\d{1,2})月',q['question'])+re.findall(r'(?<!\d)(\d{4})-(\d{2})(?![-\d])',q['question'])
+        explicit=re.findall(r'(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)',q['question'])
+        date_conflict=bool(years and (not dates or any(year not in {day[:4] for day in dates} for year in years)))
+        date_conflict=date_conflict or bool(months and (not dates or any(not any((not year or day[:4]==year) and day[5:7]==month.zfill(2) for day in dates) for year,month in months)))
+        date_conflict=date_conflict or bool(explicit and (not dates or len(explicit) not in (1,2) or any(not (day==explicit[0] if len(explicit)==1 else explicit[0]<=day<=explicit[1]) for day in dates)))
+        try:
+            for day in explicit:datetime.fromisoformat(day)
+        except ValueError:date_conflict=True
+        if date_conflict or any(term in q['question'] for term in ('今年','去年','本年','实时','本月','上月','上个月','今日','今天','昨天')):
+            return None,'追问中的日期与原分析观测不一致；请确认原时段，或新建相应日期的分析。'
+        answer=copy.deepcopy(referenced['answer']);answer.update(question_id=id,map_effect='none')
+        answer['title']='原分析来源与方法' if q['capability_id']=='source_quality' else '下载原分析资料'
+        answer.setdefault('provenance',{})['reference_question_id']=referenced['id']
+        return answer,None
+
     def process(self,id):
         try:
             q=self.get(id);self.check(id)
+            if q.get('approved_plan_id'):
+                from backend.workflows.assistant_plans import validate_input_versions
+                validate_input_versions(self.store,self.store.get('assistant_plan',q['approved_plan_id'])['input_versions'])
+            if (q.get('approved_special') or {}).get('kind')=='model_reply':
+                answer=copy.deepcopy(q['approved_special']['answer']);answer['question_id']=id
+                return self.settle(id,'answered','已保存业务说明，未运行分析任务',answer)
+            if (q.get('approved_special') or {}).get('kind')=='trend':
+                from backend.agriculture.agri_trend_services import trend_answer
+                record=self.store.agri_trend.create(q['approved_special']['inputs']);self.check(id)
+                answer=trend_answer(record);answer['question_id']=id
+                self.change(id,lambda r:r.update(binding={'type':'agri_trend','task_id':record['id'],'reused':False},capability_id='agri_series_trend'))
+                return self.settle(id,'answered','已完成已确认归档观测趋势诊断',answer)
             planner=getattr(self.store,'model_planner',None)
             gateway=getattr(self.store,'model_gateway',None)
             reference=q.get('context',{}).get('reference_question_id')
             referenced=self.get(reference) if reference else None
             if q.get('workflow_ref'):
                 return self.process_workflow(q)
+            if q.get('execution_plan_snapshot'):
+                return self.process_execution(q)
             if referenced and q.get('capability_id') in ('source_quality','download_results') and (referenced.get('workflow_ref') or (referenced.get('answer') or {}).get('trend_diagnostics')):
-                if referenced.get('status')!='answered' or not isinstance(referenced.get('answer'),dict):
-                    return self.settle(id,'needs_data','原分析尚未形成完整答案，请等待完成后再查看来源或下载。')
-                original=referenced.get('context') or {};selected=q.get('context') or {}
-                extra={key:value for key,value in selected.items() if key!='reference_question_id'}
-                binding=referenced.get('binding') or {}
-                pairs={(original.get('source_type'),original.get('source_task_id')),(binding.get('type'),binding.get('task_id'))}
-                if any(key in extra for key in ('source_type','source_task_id')):
-                    if (extra.pop('source_type',None),extra.pop('source_task_id',None)) not in pairs:
-                        return self.settle(id,'needs_data','当前选择的来源与原分析不同，请确认要查看的原成果。')
-                expected=copy.deepcopy(original)
-                snapshot=referenced['answer'].get('workflow_snapshot') or {}
-                frozen=snapshot.get('plan_snapshot') or {}
-                source=(frozen.get('nodes') or [{}])[0]
-                source_plan=source.get('frozen_plan') or {};source_ref=source.get('frozen_source') or {}
-                if 'bbox' not in expected:expected['bbox']=source_ref.get('bbox') or (source_plan.get('aoi') or {}).get('bbox')
-                if 'period' not in expected and source_plan.get('periods',{}).get('after'):
-                    start,end=source_plan['periods']['after'];expected['period']={'start':start,'end':end}
-                expected.update((frozen.get('frozen_request') or {}).get('parameters') or {})
-                if any(key not in expected or value!=expected[key] for key,value in extra.items()):
-                    return self.settle(id,'needs_data','当前范围、日期或处理条件与原分析不同，请确认原条件后查看来源或下载。')
-                evidence=((snapshot.get('result') or {}).get('provenance') or {}).get('source_ref') or {}
-                actual=evidence.get('actual_dates') or (referenced['answer'].get('trend_diagnostics') or {}).get('actual_dates') or []
-                dates=[str(value)[:10] for value in (actual.values() if isinstance(actual,dict) else actual)]
-                years=re.findall(r'(?<!\d)((?:19|20|21)\d{2})(?!\d)',q['question'])
-                months=re.findall(r'(?:(\d{4})年\s*)?(\d{1,2})月',q['question'])+re.findall(r'(?<!\d)(\d{4})-(\d{2})(?![-\d])',q['question'])
-                explicit=re.findall(r'(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)',q['question'])
-                date_conflict=bool(years and (not dates or any(year not in {day[:4] for day in dates} for year in years)))
-                date_conflict=date_conflict or bool(months and (not dates or any(not any((not year or day[:4]==year) and day[5:7]==month.zfill(2) for day in dates) for year,month in months)))
-                date_conflict=date_conflict or bool(explicit and (not dates or len(explicit) not in (1,2) or any(not (day==explicit[0] if len(explicit)==1 else explicit[0]<=day<=explicit[1]) for day in dates)))
-                try:
-                    for day in explicit:datetime.fromisoformat(day)
-                except ValueError:date_conflict=True
-                if date_conflict or any(term in q['question'] for term in ('今年','去年','本年','实时','本月','上月','上个月','今日','今天','昨天')):
-                    return self.settle(id,'needs_data','追问中的日期与原分析观测不一致；请确认原时段，或新建相应日期的分析。')
-                answer=copy.deepcopy(referenced['answer']);answer.update(question_id=id,map_effect='none')
-                answer['title']='原分析来源与方法' if q['capability_id']=='source_quality' else '下载原分析资料'
-                answer.setdefault('provenance',{})['reference_question_id']=referenced['id']
+                answer,problem=self.prepare_reference_answer(q,referenced)
+                if problem:return self.settle(id,'needs_data',problem)
                 self.change(id,lambda r:r.update(binding=copy.deepcopy(referenced.get('binding')),workflow_ref=copy.deepcopy(referenced.get('workflow_ref'))))
                 return self.settle(id,'answered','已读取原分析，未重新计算或更换数据',answer)
             # Registered analysis chains and archive diagnostics run even without
@@ -348,7 +382,7 @@ class AssistantServices:
             general_reference=bool(referenced and not referenced.get('execution_ref') and not (referenced.get('answer') or {}).get('result_ref') and (referenced.get('answer') or {}).get('provenance',{}).get('planner_mode')=='codex_cli')
             # Explicit forms and already-bound/frozen results retain their typed
             # execution path. Free text can use the locally authenticated model.
-            if self.use_execution and planner and gateway and gateway.enabled and not q.get('application_ref') and not q.get('execution_ref') and not q.get('execution_input') and (q.get('capability_id') not in ('source_quality','download_results') or general_reference):
+            if self.use_execution and planner and gateway and gateway.enabled and not q.get('approved_special') and not q.get('application_ref') and not q.get('execution_ref') and not q.get('execution_input') and (q.get('capability_id') not in ('source_quality','download_results') or general_reference):
                 self.change(id,lambda r:r.update(message='正在理解分析内容与所需条件'))
                 try:
                     decision=planner.plan(q,cancel=lambda:self.stopping or self.raw_get(id)['status']!='processing')
@@ -479,8 +513,8 @@ class AssistantServices:
             if parent_question and parent_question.get('execution_ref'):
                 # The added text may contain newly supplied dates; freeze the full
                 # clarified question rather than silently retaining the old text.
-                job=self.store.executions.create({'question':execution_question,'context':context,'request_id':request_id},parent_id=parent_question['execution_ref']['id'])
-            else:job=self.store.executions.create({'question':execution_question,'context':context,'request_id':request_id})
+                job=self.store.executions.create({'question':execution_question,'context':context,'request_id':request_id},parent_id=parent_question['execution_ref']['id'],frozen_plan=q.get('execution_plan_snapshot'))
+            else:job=self.store.executions.create({'question':execution_question,'context':context,'request_id':request_id},frozen_plan=q.get('execution_plan_snapshot'))
             linked=self.change(id,lambda r:r.update(execution_ref={'id':job['id'],'url':'/api/executions/'+job['id']}))
             if not linked:
                 # Cancellation can arrive while create() is returning its job.
@@ -528,11 +562,14 @@ class AssistantServices:
     def retry(self,id):
         q=self.get(id)
         if q['status'] not in ('failed','cancelled','needs_data'):raise GeoError('INVALID_STATE','只有失败、取消或待补信息的问题可重试',409)
+        if q.get('approved_plan_id'):
+            from backend.workflows.assistant_plans import validate_input_versions
+            validate_input_versions(self.store,self.store.get('assistant_plan',q['approved_plan_id'])['input_versions'])
         if q.get('workflow_ref'):
             job=self.store.analysis_workflows.get(q['workflow_ref']['id'])
             if job['status'] in ('failed','cancelled'):job=self.store.analysis_workflows.retry(job['id'])
             return self.create({'question':q['question'],'context':q['context']},application_ref=q.get('application_ref'),workflow_ref={'id':job['id'],'url':'/api/analysis-workflows/'+job['id']})
-        return self.create({'question':q['question'],'context':q['context']},application_ref=q.get('application_ref'))
+        return self.create({'question':q['question'],'context':q['context']},application_ref=q.get('application_ref'),frozen_plan=q.get('execution_plan_snapshot'),approved_plan_id=q.get('approved_plan_id'),approved_special=q.get('approved_special'))
     def shortcuts(self):return self.store.list('assistant_shortcut')
     def save_shortcut(self,body):
         if not isinstance(body,dict) or set(body)-{'name','question','source_question_id','question_id'}:raise GeoError('INVALID_SHORTCUT','快捷问法字段不支持',400)

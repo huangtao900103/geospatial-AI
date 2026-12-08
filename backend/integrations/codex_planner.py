@@ -178,6 +178,9 @@ class CodexPlanner:
 
     def plan(self, q, cancel=None):
         trusted = copy.deepcopy(q.get('context') or {}); question = str(q.get('question') or '')
+        # Preview callers may infer language, but must not acquire boundaries,
+        # imagery or other data while validating the proposed operation.
+        allow_network = not q.get('_preview_only', False)
         # An explicit stored reference has stronger semantics than a model's
         # guess. Preserve the existing immutable lineage path in its entirety.
         if q.get('application_ref') or q.get('execution_ref') or PIN_FIELDS & set(trusted):
@@ -192,7 +195,8 @@ class CodexPlanner:
         if trusted.get('source_type') == 'agriculture_atlas':
             return _base('fallback', provenance={'planner': 'existing_versioned_product'})
         from backend.agriculture.crop_reference_services import prepare_question as prepare_crop_reference
-        if prepare_crop_reference(self.store,question,trusted) is not None:
+        if (prepare_crop_reference(self.store,question,trusted) if allow_network else
+                prepare_crop_reference(self.store,question,trusted,allow_network=False)) is not None:
             return _base('fallback',provenance={'planner':'registered_crop_reference_analysis'})
         from backend.agriculture.agri_series_read import prepare_series_read
         if prepare_series_read(self.store,question,trusted) is not None:
@@ -205,9 +209,15 @@ class CodexPlanner:
             return _base('fallback',provenance={'planner':'registered_series_diagnostic'})
         try:
             apps, app_catalog, products = self._catalog(); history = self._history(q)
-            result = self.gateway.complete({'instructions': INSTRUCTIONS, 'question': question,
-                                            'trusted_context': trusted, 'history': history,
-                                            'applications': app_catalog, 'regional_products': products}, PLAN_SCHEMA, cancel=cancel)
+            payload = {'instructions': INSTRUCTIONS, 'question': question,
+                       'trusted_context': trusted, 'history': history,
+                       'applications': app_catalog, 'regional_products': products}
+            metering = getattr(getattr(self.store, 'platform', None), 'metering', None)
+            # The legacy assistant owns only the local workspace; never infer
+            # a project identifier from natural language or browser metadata.
+            result = (metering.complete('local', payload, PLAN_SCHEMA, cancel=cancel,
+                                        request_id=q.get('id'), operation='map_assistant', gateway=self.gateway)
+                      if metering else self.gateway.complete(payload, PLAN_SCHEMA, cancel=cancel))
             output = result['output']; metadata = result.get('metadata') or {}
             if not isinstance(output, dict) or set(output) != set(FIELDS) or any(not isinstance(output[key], str) for key in FIELDS):
                 raise ValueError('model plan shape')
@@ -232,7 +242,9 @@ class CodexPlanner:
             if decision == 'clarify': return self._clarify(message or '请补充分析范围、日期和目标。', provenance)
             # A read-only planning pass can create catalog-plan audit rows, so
             # run the legacy preflight only after an execution decision.
-            original = self.store.executions.prepare(question, {k: v for k, v in trusted.items() if k != 'conversation_question_id'})
+            preflight_context = {k: v for k, v in trusted.items() if k != 'conversation_question_id'}
+            original = (self.store.executions.prepare(question, preflight_context) if allow_network else
+                        self.store.executions.prepare(question, preflight_context, allow_network=False))
             strict_block = original.get('status') == 'unsupported' or (original.get('intent') in ('regional_product_read', 'source_quality', 'download_results') and original.get('blocking_gaps'))
             if strict_block: return _base('fallback', provenance=provenance)
             if decision == 'regional_read':
@@ -296,7 +308,9 @@ class CodexPlanner:
                 if 'threshold' not in parameters: parameters['threshold'] = None
                 elif parameters['threshold'] is not None and str(parameters['threshold']) not in question and parameters['threshold'] != trusted.get('threshold'):
                     return self._clarify('请明确指数筛选阈值，或说明不需要阈值筛选。', provenance, ['threshold'])
-            payload, frozen = self.store.applications.prepare({'application_id': app['id'], 'context': context, 'parameters': parameters})
+            application_input = {'application_id': app['id'], 'context': context, 'parameters': parameters}
+            payload, frozen = (self.store.applications.prepare(application_input) if allow_network else
+                               self.store.applications.prepare(application_input, allow_network=False))
             return _base('execute', message, title, provenance, execution_question=payload['question'],
                          execution_context=payload['context'], application_ref=frozen)
         except (GeoError, ValueError, TypeError, KeyError, OverflowError, RecursionError):

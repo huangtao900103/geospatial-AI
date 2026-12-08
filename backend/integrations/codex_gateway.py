@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
@@ -21,10 +22,54 @@ class CodexGatewayError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code, self.message = code, message
+        self.metadata = {}
 
 
 def _error(code, message):
     raise CodexGatewayError(code, message)
+
+
+def normalize_usage(value):
+    """Input includes cached input; absent counts must never become zero."""
+    value = value if isinstance(value, dict) else {}
+    result = {}
+    for key in ('input_tokens', 'cached_input_tokens', 'output_tokens'):
+        count = value.get(key)
+        result[key] = count if type(count) is int and 0 <= count <= 10**12 else None
+    incoming, cached, outgoing = (result[k] for k in ('input_tokens', 'cached_input_tokens', 'output_tokens'))
+    if incoming is not None and cached is not None and cached > incoming:
+        result['cached_input_tokens'] = cached = None
+    result['uncached_input_tokens'] = incoming - cached if incoming is not None and cached is not None else None
+    result['total_tokens'] = incoming + outgoing if incoming is not None and outgoing is not None else None
+    result['receipt_status'] = 'confirmed' if all(result[k] is not None for k in ('input_tokens','cached_input_tokens','output_tokens')) else 'partial' if any(v is not None for v in result.values()) else 'missing'
+    return result
+
+
+def read_usage_receipt(path):
+    """Keep only provider numeric receipts, never raw CLI diagnostics."""
+    receipts=[]; seen=set()
+    try:
+        if not path.is_file() or path.stat().st_size > 4*1024*1024:return normalize_usage(None)
+        for line in path.read_text(encoding='utf-8').splitlines():
+            try:event=json.loads(line)
+            except (ValueError,TypeError):continue
+            if not isinstance(event,dict) or event.get('type')!='turn.completed':continue
+            turn=event.get('turn_id')
+            if isinstance(turn,str) and turn in seen:continue
+            if isinstance(turn,str):seen.add(turn)
+            receipts.append(normalize_usage(event.get('usage')))
+    except (OSError,UnicodeError):return normalize_usage(None)
+    if not receipts:return normalize_usage(None)
+    return normalize_usage({k:sum(r[k] for r in receipts) if all(r[k] is not None for r in receipts) else None for k in ('input_tokens','cached_input_tokens','output_tokens')})
+
+
+@contextmanager
+def receipt_directory(gateway):
+    with tempfile.TemporaryDirectory(prefix='geoai-codex-') as directory:
+        try:yield directory
+        except Exception as error:
+            error.metadata={'provider':'codex_cli','model':gateway.model or 'codex-default','request_sent':gateway._process is not None,'usage':read_usage_receipt(Path(directory)/'events.jsonl')}
+            raise
 
 
 def _json(value, code="CODEX_INVALID_INPUT"):
@@ -258,7 +303,8 @@ class CodexGateway:
         if not self.enabled or self._closed:
             _error("CODEX_DISABLED", "Codex测试接入尚未启用。")
         if self._cancelled(cancel):
-            _error("CODEX_CANCELLED", "本次模型请求已取消。")
+            error=CodexGatewayError("CODEX_CANCELLED", "本次模型请求已取消。")
+            error.metadata={'request_sent':False};raise error
         prompt = _json(payload)
         schema_text = _json(schema, "CODEX_INVALID_SCHEMA")
         if not isinstance(schema, dict) or schema.get("type") != "object":
@@ -283,7 +329,7 @@ class CodexGateway:
                 _error("CODEX_UNAVAILABLE", "本机未找到Codex命令，请检查本地安装。")
             if not status["available"]:
                 _error("CODEX_NOT_LOGGED_IN", "本机Codex登录不可用，请在本机完成登录后重试。")
-            with tempfile.TemporaryDirectory(prefix="geoai-codex-") as directory:
+            with receipt_directory(self) as directory:
                 folder = Path(directory)
                 schema_path, output_path = folder / "schema.json", folder / "answer.json"
                 prompt_path, events_path, errors_path = folder / "request.json", folder / "events.jsonl", folder / "errors.log"
@@ -361,7 +407,8 @@ class CodexGateway:
                     _error("CODEX_INVALID_OUTPUT", "模型返回不符合约定结构，未提交分析操作。")
                 self._inference_verified = True
                 return {"output": result, "metadata": {"provider": "codex_cli", "model": self.model or "codex-default",
-                        "duration_ms": round((time.monotonic() - start) * 1000), "cli_version": status["version"]}}
+                        "duration_ms": round((time.monotonic() - start) * 1000), "cli_version": status["version"],
+                        "request_sent": True, "usage": read_usage_receipt(events_path)}}
         finally:
             if process is not None and process.poll() is None:
                 self._stop(process)

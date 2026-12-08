@@ -5,7 +5,7 @@ export interface Entity { id: string; name?: string; [key: string]: unknown }
 export interface Dataset extends Entity { source_type: string; geojson?: FeatureCollection; feature_count?: number }
 export interface Analysis extends Entity { dataset_id?: string; algorithm_id?: string; geojson?: FeatureCollection }
 export interface Task extends Entity { status?: string; result?: Record<string, unknown> | null }
-export type View = 'map' | 'data' | 'production' | 'area' | 'vector' | 'integrations'
+export type View = 'showcase' | 'map' | 'data' | 'production' | 'area' | 'vector' | 'integrations' | 'platform'
 export type MapTab = 'map' | 'applications' | 'history' | 'chat' | 'operations'
 export interface Bootstrap { integrations?: Entity[]; [key: string]: unknown }
 export interface RequestOptions { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown; signal?: AbortSignal }

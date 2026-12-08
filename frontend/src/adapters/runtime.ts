@@ -1,7 +1,7 @@
 /** Boundary for tested scientific/map modules. New navigation and shared state live in Vue/Pinia.
  * Dynamic records are confined here because older modules use polymorphic result envelopes.
  */
-import { h, markRaw, render, type AppContext } from 'vue'
+import { h, markRaw, render, nextTick, type AppContext } from 'vue'
 import TaskHistory from '../components/TaskHistory.vue'
 import AgricultureOperations from '../components/AgricultureOperations.vue'
 import { MapWorkspace } from '../workspaces/map-workspace.js'
@@ -10,6 +10,8 @@ import { SourcesWorkspace } from '../workspaces/sources-workspace.js'
 import { ProductionWorkspace } from '../workspaces/production-workspace.js'
 import { LandcoverWorkspace } from '../workspaces/landcover-workspace.js'
 import { api } from '../services/api'
+import { platformProject, platformFile } from '../services/platform'
+import { canLeaveWorkspace, setWorkMode, approveNavigation } from '../services/experience'
 import { useWorkspaceStore } from '../stores/workspace'
 import type { Area, Dataset, FeatureCollection, MapTab, View } from '../types/api'
 // Explicit interop boundary; it is not used by the typed store, API client or Vue forms.
@@ -21,7 +23,13 @@ export class WorkspaceRuntime {
  private historyHost?:HTMLElement; private operationsHost?:HTMLElement; private currentHost?: HTMLElement; private contextState: { [key: string]: any } = {}; private disposed = false
  private store = useWorkspaceStore()
  constructor(private navigate: (view: View, tab?: MapTab) => void, private appContext?:AppContext) {}
- private request = <T = unknown>(path: string, options = {}) => api<T>(path, options)
+ private request = async <T = unknown>(path: string, options = {}):Promise<T> => {
+  const project=platformProject.value
+  if(platformProject.value!=='local'&&!/^\/(?:map\/(?:config|layers|search|reverse|boundaries)|tiles\/|tianditu\/)/.test(path))return Promise.reject(Error('此专题属于本地参考项目，请从应用中心明确选择本地资料后使用'))
+  const result=await api<T>(path, options)
+  if(this.disposed||platformProject.value!==project)throw Error('项目已切换，旧请求返回内容已忽略')
+  return result
+ }
  private common() { return { api: this.request, toast: this.store.toast, showDialog: this.store.showDialog } }
  private getSources(): Engine {
   if (!this.sources) this.sources = markRaw(new (SourcesWorkspace as unknown as Constructor)({ ...this.common(),
@@ -38,6 +46,7 @@ export class WorkspaceRuntime {
  private getCopilot(): Engine {
   if (!this.copilot) this.copilot = markRaw(new (MapCopilot as unknown as Constructor)({ ...this.common(),
    onHistoryHost:(host:HTMLElement|null)=>this.mountHistory(host),
+   onEditPrompt:(question:string,context?:Record<string,unknown>)=>{this.store.promptDraft=question||'';this.store.promptContext={...(context||{})};this.store.promptFocus++},
    currentAtlasProduct: () => [...(this.map?.overlays?.values() || [])].find(r => r.visible && r.meta?.atlas_product)?.meta.atlas_product || null,
    onAtlasMap: (product: RecordData) => this.showAtlas(product, {}, true),
    onSceneImport: (name: string, geojson: unknown) => this.store.importDataset(name, geojson),
@@ -99,8 +108,30 @@ export class WorkspaceRuntime {
   }))
   return this.landcover
  }
- private context() { return { ...this.contextState, selectedAOI: this.store.area, datasets: this.store.datasets, analyses: this.store.analyses, runs: [], apps: [],
+ private context() { if(platformProject.value!=='local')return {...this.contextState,selectedAOI:this.store.area,datasets:[],analyses:[],runs:[],apps:[],productionTasks:[],landcoverTasks:[],croplandTasks:[],agricultureTasks:[],rasterProcessingTasks:[]}
+ return { ...this.contextState, selectedAOI: this.store.area, datasets: this.store.datasets, analyses: this.store.analyses, runs: [], apps: [],
   productionTasks: this.store.tasks.production, landcoverTasks: this.store.tasks.landcover, croplandTasks: this.store.tasks.cropland, agricultureTasks: this.store.tasks.agriculture, rasterProcessingTasks: this.store.tasks.rasterProcessing } }
+ async prepareAnalysis(question:string,context:Record<string,unknown>={}) {
+  this.navigate('map','chat'); await nextTick()
+  return this.getCopilot().ask(question,undefined,Object.keys(context).length?{context}:{})
+ }
+ async showAssistantResult(question:RecordData){
+  if(this.disposed||platformProject.value!=='local')throw Error('遥感专业成果属于本地参考项目，请切换项目后查看')
+  await this.showQuestion(question,{explicit:true})
+  if(this.disposed||platformProject.value!=='local')throw Error('项目已切换，旧成果已忽略')
+  this.navigate('map','map')
+ }
+ invalidateAnalysisPlan(){this.copilot?.markPlanContextChanged?.()}
+ async openIndustryScenario(id:string){
+  this.navigate('map','applications');await nextTick();await this.getCopilot().openIndustryScenario(id)
+ }
+ async openAtlasVersion(id:string,version:string){
+  this.navigate('map','applications');await nextTick();const engine=this.getCopilot();await engine.agricultureAtlas.open(id,{expectedSha:version});engine.render()
+ }
+ async reuseAnalysisTemplate(id:string){
+  this.navigate('map','chat');await nextTick()
+  await this.getCopilot().reuseShortcut(id)
+ }
  async syncMap() {
   if (!this.map?._mounted || this.disposed) return
   await this.map.updateContext(this.context())
@@ -132,11 +163,25 @@ export class WorkspaceRuntime {
  }
  async showDataset(id: string) {
   const dataset = await api<Dataset>('/datasets/' + encodeURIComponent(id)); if (dataset.source_type !== 'user') throw Error('请选择用户上传的数据')
+  this.invalidateAnalysisPlan();this.store.promptContext={dataset_id:id}
   this.contextState.assistantSelection = null
   this.contextState.uploadedDatasetSelection = { dataset, dataset_id: id, token: Date.now() }
   // MapWorkspace consumes the frozen dataset selection, not an inferred bbox.
   this.contextState.externalGeoJSON = dataset.geojson; this.contextState.externalSource = 'dataset:' + id; this.contextState.externalMeta = dataset; this.contextState.externalFocus = Date.now()
   this.store.dialog = null; this.navigate('map', 'map'); await this.syncMap()
+ }
+ async showPlatformResult(item: Record<string,any>) {
+  if(this.disposed||(item.project_id&&item.project_id!==platformProject.value))throw Error('此成果不属于当前项目')
+  const raster=item.data?.raster||item.raster, bounds=raster?.map_bounds
+  const hasRaster=!!raster?.index&&Array.isArray(bounds)&&bounds.length===4&&bounds.every(Number.isFinite)&&bounds[0]<bounds[2]&&bounds[1]<bounds[3]&&bounds[0]>=-180&&bounds[2]<=180&&bounds[1]>=-85.05112878&&bounds[3]<=85.05112878
+  const geo=item.geojson||item.data?.geojson||(hasRaster?{type:'FeatureCollection',features:[]}:null)
+  if(!hasRaster&&!geo?.features?.length)throw Error(raster?.map_unavailable||'此成果没有可显示的空间对象')
+  const meta={...item,feature_count:geo.features.length,...(hasRaster?{platform_raster:true,raster,production_result:{geojson:geo,image:{url:platformFile(item.data?'results':'assets',item.id,'map-preview'),bounds,attribution:'项目上传影像 · 来源与许可见成果详情'}}}:{})}
+  this.invalidateAnalysisPlan();this.store.promptContext={}
+  this.contextState.assistantSelection=null;this.contextState.uploadedDatasetSelection=null
+  this.contextState.externalGeoJSON=geo;this.contextState.externalSource='platform:'+item.id
+  this.contextState.externalMeta=meta;this.contextState.externalFocus=Date.now()
+  this.store.dialog=null;setWorkMode('use');this.navigate('map','map');await this.syncMap()
  }
  async showAnalysis(result: RecordData) { await this.showQuestion({ id: result.id, answer: { result_ref: { type: 'analysis', task_id: result.id } } }, { explicit: true }); this.navigate('map', 'map') }
  private async showAtlas(product: RecordData, options = {}, closePanel = false) {
@@ -145,6 +190,7 @@ export class WorkspaceRuntime {
   await this.syncMap(); await this.map.showAtlasProduct(product, options); if (closePanel && window.innerWidth <= 760) this.map.setAssistantOpen(false)
  }
  private async showQuestion(question: RecordData, { fit = true, explicit = false } = {}) {
+  if(this.disposed||platformProject.value!=='local')throw Error('此专题成果仅属于本地参考项目')
   const answer = question.answer, ref = answer?.result_ref
   if (!ref || (!explicit && answer.map_effect === 'none')) return
   if (ref.type === 'agriculture_atlas') {
@@ -156,6 +202,7 @@ export class WorkspaceRuntime {
   let task: RecordData
   if (ref.type === 'analysis') { const a = await api<RecordData>('/analysis/' + encodeURIComponent(ref.task_id)); task = { id: a.id, algorithm_id: a.algorithm_id, result: a } }
   else { if (!paths[ref.type]) throw Error('当前答案未提供可显示的空间成果'); task = await api<RecordData>('/' + paths[ref.type] + '/tasks/' + encodeURIComponent(ref.task_id)) }
+  if(this.disposed||platformProject.value!=='local')throw Error('项目已切换，旧成果已忽略')
   if (!task.result) throw Error('对应任务尚无可展示成果')
   const kind = ref.type === 'raster_processing' ? 'rasterProcessing' : ref.type
   if (kind in this.store.tasks) this.store.tasks[kind] = [task, ...this.store.tasks[kind].filter(t => t.id !== task.id)]
@@ -170,7 +217,8 @@ export class WorkspaceRuntime {
  async mountSourceAdvanced(tab:'library'|'search',host:HTMLElement){const engine=this.getSources();engine.tab=tab;await engine.mount(host)}
  async showSourceDetail(id:string){await this.getSources().detail(id)}
  async action(name: string, target?: HTMLElement) {
-  if (name === 'import-dialog') this.store.overlay = 'upload'
+  if (name === 'platform-results') {if(!canLeaveWorkspace())return;setWorkMode('use');approveNavigation('#/platform/results');location.hash='#/platform/results'}
+  else if (name === 'import-dialog') this.store.overlay = 'upload'
   else if (name === 'source-coverage') await this.getSources().showCoverage()
   else if (name === 'tianditu-config') await this.getSources().showTianditu()
   else if (name === 'open-sources') { this.store.dialog = null; this.store.setDataTab('catalog'); this.navigate('data') }
@@ -182,8 +230,9 @@ export class WorkspaceRuntime {
   } else if (name === 'close-dialog') this.store.dialog = null
   else if (name === 'guide') this.store.overlay = 'guide'
  }
- refreshUserData() { if (this.copilot) this.copilot.userDatasets = this.store.datasets.filter(d => d.source_type === 'user'); void this.sources?.refreshDatasets(); void this.syncMap() }
+ refreshUserData() { if (this.copilot) this.copilot.userDatasets = (platformProject.value==='local'?this.store.datasets:[]).filter(d => d.source_type === 'user'); void this.sources?.refreshDatasets(); void this.syncMap() }
  destroy() {
+  this.invalidateAnalysisPlan();
   this.disposed = true; this.deactivate()
   this.map?._sizeObserver?.disconnect(); this.map?.map?.remove(); clearTimeout(this.map?.searchTimer); clearTimeout(this.map?.baseSlowTimer)
   if(this.historyHost)render(null,this.historyHost);this.historyHost=undefined;this.sources?.destroy?.(); this.currentHost = undefined

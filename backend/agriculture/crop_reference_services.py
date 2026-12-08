@@ -50,7 +50,7 @@ def crop_scope_error(product,question,context):
  if 'dataset_id' in context:return '用户地块范围与作物成果不能自动互换，请明确分析范围。'
  return None
 
-def prepare_question(store,question,context):
+def prepare_question(store,question,context,allow_network=True):
  if not getattr(store,'crop_reference',None) or not ('水稻' in question or 'globalrice20' in question.lower()) or not any(w in question for w in ('面积','分布','上图','提取','统计','核算','标注','显示')):return None
  blocked=lambda m:{'intent':'crop_reference','status':'needs_data','missing_fields':[],'blocking_gaps':[m],'clarification_message':m,'executable':False}
  from backend.analysis.cropland_services import requests_subannual_period
@@ -77,7 +77,7 @@ def prepare_question(store,question,context):
   if re.search(r'[\u4e00-\u9fff]{2,}(?:市|县|省)',question) and not any(w in question for w in ('选区','所选','选中','框选')):return blocked('请明确按地图选区分析，或明确仙桃全市；不能用当前矩形替代问题中的行政范围。')
   inputs['bbox']=copy.deepcopy(context['bbox'])
  else:return blocked('请在地图明确框选，或指定市县全名查询2024年水稻参考面积。')
- try:store.crop_reference.prepare(inputs)
+ try:store.crop_reference.prepare(inputs) if allow_network else store.crop_reference.prepare(inputs,allow_network=False)
  except GeoError as e:return blocked(e.message)
  return {'version':VERSION,'question':question,'context':copy.deepcopy(context),'intent':'crop_reference','status':'ready','missing_fields':[],'blocking_gaps':[],'executable':True,'force':inputs['force'],'tool':{'id':'crop_reference_analysis','version':VERSION,'inputs':inputs},'plan_ref':None,'source_snapshot':{'source_id':SOURCE_ID,'product_year':2024,'operation':'native_published_crop_classification'},'planner':'bounded_rules_no_general_llm'}
 def validate_metadata(item,collection):
@@ -92,15 +92,16 @@ def validate_metadata(item,collection):
 class CropReferenceServices:
  def __init__(self,store,source_path=None,metadata_provider=None):
   self.store=store;self.root=Path(store.db_path).parent/'crop-reference';self.lock=threading.RLock();self.source_path=source_path;self.metadata_provider=metadata_provider
- def administrative_boundary(self,region):
-  with self.lock:return self._administrative_boundary(region)
- def _administrative_boundary(self,region):
+ def administrative_boundary(self,region,allow_network=True):
+  with self.lock:return self._administrative_boundary(region,allow_network=allow_network)
+ def _administrative_boundary(self,region,allow_network=True):
   if not isinstance(region,str) or not re.fullmatch(r'(?:[\u4e00-\u9fff]{2,24}(?:市|县|区|自治州)|\d{6}|\d{9})',region):raise GeoError('CROP_REGION_REQUIRED','请输入市县完整名称或行政编码；不自动选择相似地名',422)
   path=self.root/'boundaries'/(digest(region)+'.json')
   if path.is_file():
    cached=json.loads(path.read_text());item=cached['item']
    if cached.get('sha256')!=digest(item):raise GeoError('CROP_BOUNDARY_CHANGED','行政参考范围缓存校验失败',409)
   else:
+   if not allow_network:raise GeoError('CROP_BOUNDARY_NOT_LOADED','计划预览不会下载行政边界；请先导入该地区边界，或明确使用地图选区。',422)
    provider=getattr(self.store,'tianditu',None)
    if not provider:raise GeoError('CROP_BOUNDARY_UNAVAILABLE','行政范围服务未配置，请使用地图选区',422)
    candidates=provider.administrative(region)['results']
@@ -132,7 +133,7 @@ class CropReferenceServices:
    except GeoError:raise
    except Exception:raise GeoError('CROP_CATALOG_UNAVAILABLE','ESA作物目录暂不可读取，未使用模拟分类',502)
   asset=validate_metadata(record['item'],record['collection']);return record,asset
- def prepare(self,body):
+ def prepare(self,body,allow_network=True):
   if not isinstance(body,dict) or set(body)-{'source_id','bbox','scope','region','force'} or body.get('source_id')!=SOURCE_ID:raise GeoError('CROP_REFERENCE_INPUT','请选择已接通的2024年GlobalRice20来源',422)
   if type(body.get('force',False))is not bool:raise GeoError('CROP_REFERENCE_INPUT','重算条件须为布尔值',400)
   scope=body.get('scope','selected_aoi')
@@ -142,7 +143,7 @@ class CropReferenceServices:
    geo,meta=load_boundary();bbox=meta['bbox']
   elif scope=='administrative':
    if 'bbox' in body:raise GeoError('CROP_SCOPE_CONFLICT','行政全域分析不能同时提交地图矩形',422)
-   geo,meta=self.administrative_boundary(body.get('region'));bbox=meta['bbox']
+   geo,meta=self.administrative_boundary(body.get('region'),allow_network=allow_network);bbox=meta['bbox']
    if not -135<=bbox[0]<bbox[2]<=180 or not -80<=bbox[1]<bbox[3]<=80:raise GeoError('CROP_COVERAGE_GAP','该行政区不在已登记作物产品范围内',422)
    cell=.0001796630568239043
    if (math.ceil((bbox[2]-bbox[0])/cell)+2)*(math.ceil((bbox[3]-bbox[1])/cell)+2)>20_000_000:raise GeoError('CROP_PIXEL_LIMIT','该行政全域超过本机2000万原生像元上限，请框选子区；不降采样冒充全域统计',422)

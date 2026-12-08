@@ -31,6 +31,8 @@ from backend.core.map_services import MapServices
 from backend.analysis.landcover_services import LandcoverServices, capabilities as landcover_capabilities
 from backend.analysis.cropland_services import CroplandServices, capabilities as cropland_capabilities
 from backend.workflows.assistant_services import AssistantServices, capabilities as assistant_capabilities
+from backend.workflows.assistant_plans import AssistantPlanServices
+from backend.workflows.platform_services import PlatformServices, public as platform_public
 from backend.catalog.data_catalog_services import DataCatalogServices
 from backend.workflows.execution_services import ExecutionServices, capabilities as execution_capabilities
 from backend.workflows.application_services import ApplicationServices
@@ -46,6 +48,7 @@ from backend.analysis.production_services import ProductionServices, capabilitie
 from backend.agriculture.agriculture_services import AgricultureServices
 from backend.analysis.raster_processing_services import RasterProcessingServices, capabilities as raster_processing_capabilities
 from backend.integrations.codex_gateway import CodexGateway
+from backend.integrations.model_provider import create_gateway, connection_status, check_connection
 from backend.integrations.codex_planner import CodexPlanner
 
 ROOT = PROJECT_ROOT
@@ -205,10 +208,14 @@ def local_model_config(path):
     if not path.is_file():return {'enabled':False,'timeout':180}
     if path.stat().st_size>4096:raise ValueError('model configuration is too large')
     value=json.loads(path.read_text(encoding='utf-8'))
-    if not isinstance(value,dict) or set(value)-{'provider','enabled','model','timeout'}:
-        raise ValueError('model configuration only accepts provider/enabled/model/timeout')
-    if value.get('provider')!='codex_cli':raise ValueError('only codex_cli is configured for this local test')
-    return {'enabled':value.get('enabled',False),'model':value.get('model'),'timeout':value.get('timeout',180)}
+    if not isinstance(value,dict):raise ValueError('model configuration must be an object')
+    provider=value.get('provider')
+    allowed={'provider','enabled','model','timeout'}
+    if provider=='openai_compatible':allowed|={'base_url','api_key_env','response_format'}
+    if set(value)-allowed:raise ValueError('model configuration contains unsupported or secret fields')
+    if provider=='codex_cli':return {'enabled':value.get('enabled',False),'model':value.get('model'),'timeout':value.get('timeout',180)}
+    if provider=='openai_compatible':return {'provider':provider,'enabled':value.get('enabled',False),'model':value.get('model'),'timeout':value.get('timeout',180),'base_url':value.get('base_url'),'api_key_env':value.get('api_key_env','OPENAI_API_KEY'),'response_format':value.get('response_format','json_schema')}
+    raise ValueError('unsupported server-side model provider')
 
 
 class Workspace:
@@ -248,14 +255,16 @@ class Workspace:
         self.executions = ExecutionServices(self)
         self.analysis_workflows = AnalysisWorkflowServices(self)
         self.applications = ApplicationServices(self)
-        self.model_gateway = CodexGateway(**local_model_config(Path(self.db_path).parent / 'integrations' / 'model.json'))
+        self.model_gateway = create_gateway(local_model_config(Path(self.db_path).parent / 'integrations' / 'model.json'))
         self.model_planner = CodexPlanner(self, self.model_gateway)
         self.assistant = AssistantServices(self)
+        self.assistant_plans = AssistantPlanServices(self)
         self.scene_workflows = SceneWorkflowServices(self)
         self.agri_operations = OperationsServices(self)
         self.search_services = SearchServices(self, tianditu=self.tianditu)
         self.inspection_services = InspectionServices(self)
         self.result_bundles = ResultBundleServices(self)
+        self.platform = PlatformServices(self)
         self.analysis_workflows.resume_pending()
 
     @contextmanager
@@ -417,6 +426,7 @@ class Workspace:
         return self.save("integration", {"id": ident, "endpoint": endpoint, "protocol": protocol, "status": "草案已保存", "verified": False, "created_at": now()})
 
     def close(self):
+        self.platform.close()
         self.model_gateway.close()
         self.analysis_workflows.close()
         self.executions.close()
@@ -501,7 +511,8 @@ def make_handler(workspace, static_dir=None, allowed_hosts=()):
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 raise APIError("INVALID_BODY", "无效请求长度")
-            if length < 0 or length > MAX_BODY:
+            body_limit = 24 * 1024 * 1024 if urlsplit(self.path).path.startswith('/api/platform/imports') else MAX_BODY
+            if length < 0 or length > body_limit:
                 if MAX_BODY < length <= MAX_BODY * 2:
                     self.connection.settimeout(3)
                     try:
@@ -509,7 +520,7 @@ def make_handler(workspace, static_dir=None, allowed_hosts=()):
                     except (OSError, TimeoutError):
                         pass
                 self.close_connection = True
-                raise APIError("BODY_TOO_LARGE", "请求体超出 2 MB 上限", 413)
+                raise APIError("BODY_TOO_LARGE", "请求体超出本接口上限", 413)
             if "application/json" not in self.headers.get("Content-Type", ""):
                 raise APIError("INVALID_CONTENT_TYPE", "请使用 application/json 请求", 415)
             try:
@@ -543,6 +554,13 @@ def make_handler(workspace, static_dir=None, allowed_hosts=()):
                 if method in ("POST", "PATCH"):
                     self.check_origin()
                     body = self.body()
+                if parts and parts[0] == 'platform':
+                    project=self.headers.get('X-Project-ID') or query.get('project',['local'])[0]
+                    if method=='GET' and len(parts)==5 and parts[1]=='files' and parts[2] in ('assets','results','projects'):
+                        output=workspace.platform.file_output(project,parts[2],parts[3],parts[4],query.get('q',[''])[0][:1000],metering_filters=query)
+                        return self.artifact_response(output,None if parts[4]=='preview' else output.name)
+                    result=workspace.platform.route(method,parts[1:],query,body if method in ('POST','PATCH') else {},project)
+                    return self.json_response(platform_public(result),201 if method=='POST' else 200)
                 if parts and parts[0] == 'agri-operations':
                     return self.json_response(workspace.agri_operations.route(method,parts[1:],query,body if method in ('POST','PATCH') else None),201 if method=='POST' else 200)
                 if method == "GET":
@@ -583,7 +601,7 @@ def make_handler(workspace, static_dir=None, allowed_hosts=()):
                     if parts == ["ai-tools"]:
                         return self.json_response(ai_data_tools(workspace.model_gateway.status()))
                     if parts == ["assistant", "model"]:
-                        return self.json_response({**workspace.model_gateway.status(), 'mode':'local_test', 'execution':'validated_registered_tools'})
+                        return self.json_response(connection_status(workspace))
                     if parts == ["observations"]:
                         return self.json_response(workspace.observations.list(query))
                     if len(parts) == 2 and parts[0] == "observations":
@@ -640,6 +658,10 @@ def make_handler(workspace, static_dir=None, allowed_hosts=()):
                         return self.json_response(workspace.data_catalog.list_plans())
                     if len(parts) == 2 and parts[0] == "data-plans":
                         return self.json_response(workspace.data_catalog.get_plan(parts[1]))
+                    if parts == ["assistant", "plans"]:
+                        return self.json_response(workspace.assistant_plans.list())
+                    if len(parts) == 3 and parts[:2] == ["assistant", "plans"]:
+                        return self.json_response(workspace.assistant_plans.get(parts[2]))
                     if parts == ["assistant", "capabilities"]:
                         return self.json_response(assistant_capabilities())
                     if parts == ["assistant", "questions"]:
@@ -759,6 +781,13 @@ def make_handler(workspace, static_dir=None, allowed_hosts=()):
                         return self.json_response(workspace.data_catalog.create_draft(body), 201)
                     if parts == ["data-plans"]:
                         return self.json_response(workspace.data_catalog.create_plan(body), 201)
+                    if parts == ["assistant", "plans"]:
+                        return self.json_response(workspace.assistant_plans.create(body), 201)
+                    if parts == ["assistant", "model", "check"]:
+                        project=self.headers.get('X-Project-ID') or 'local'
+                        return self.json_response(check_connection(workspace,project,body))
+                    if len(parts) == 4 and parts[:2] == ["assistant", "plans"] and parts[3] == "execute":
+                        return self.json_response(workspace.assistant_plans.execute(parts[2], body), 201)
                     if parts == ["assistant", "questions"]:
                         return self.json_response(workspace.assistant.create(body), 201)
                     if len(parts) == 4 and parts[:2] == ["assistant", "questions"]:

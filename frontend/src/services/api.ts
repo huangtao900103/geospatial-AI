@@ -10,7 +10,9 @@ export function createApiClient(transport: typeof fetch = fetch): ApiClient {
   const abort = () => controller.abort()
   options.signal?.addEventListener('abort', abort, { once: true })
   if (options.signal?.aborted) controller.abort()
-  const timeout = setTimeout(abort, path === '/data-sources/search' ? 45000 : path === '/integrations/tianditu/check' ? 25000 : path.startsWith('/public/') ? 18000 : 12000)
+  // Model planning may use the server's maximum 300-second timeout.
+  // Plan reads and execution requests keep the normal request timeout.
+  const timeout = setTimeout(abort, path === '/assistant/plans' && options.method === 'POST' ? 310000 : path === '/data-sources/search' ? 45000 : path === '/integrations/tianditu/check' ? 25000 : path.startsWith('/public/') ? 18000 : 12000)
   try {
    const response = await transport('/api' + path, { method: options.method || 'GET', signal: controller.signal,
     headers: options.body === undefined ? {} : { 'Content-Type': 'application/json' },

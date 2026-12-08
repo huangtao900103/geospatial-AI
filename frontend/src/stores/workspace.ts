@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { api } from '../services/api'
+import { platformProject } from '../services/platform'
 import * as contract from '../services/contracts'
 import type { Analysis, Area, Bootstrap, Dataset, DataSource, Entity, MapTab, RequestOptions, ResourceKey, ResourceState, Task, View } from '../types/api'
 export function readStored<T>(key: string, fallback: T): T { try { return JSON.parse(localStorage.getItem(key) || 'null') ?? fallback } catch { return fallback } }
@@ -25,13 +26,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
  const tasks = ref<Record<string, Task[]>>({ production: [], landcover: [], cropland: [], agriculture: [], rasterProcessing: [] })
  const resources = ref(Object.fromEntries(resourceKeys.map(key=>[key,{status:'idle',error:'',updatedAt:null}])) as Record<ResourceKey, ResourceState>)
  const issues = computed(()=>resourceKeys.filter(key=>resources.value[key].status==='error'))
- const stored = readStored<unknown>('geoai-v9-selected-area', null), area = ref<Area | null>(validArea(stored) ? stored : null)
+ const stored = readStored<unknown>('geoai-selected-area:'+platformProject.value,platformProject.value==='local'?readStored<unknown>('geoai-v9-selected-area',null):null), area = ref<Area | null>(validArea(stored) ? stored : null)
+ const promptDraft=ref(''), promptContext=ref<Record<string,unknown>>({}), promptFocus=ref(0)
  const notice = ref(''), dialog = ref<{ title: string; html: string; actions: string } | null>(null), overlay = ref<'upload' | 'command' | 'tools' | 'guide' | null>(null)
  const versions = Object.fromEntries(resourceKeys.map(key=>[key,0])) as Record<ResourceKey,number>
  const controllers = new Map<ResourceKey, AbortController>()
  let noticeTimer: ReturnType<typeof setTimeout> | undefined, loadId=0, bootstrapController:AbortController|undefined, disposed=false
  function toast(message: string) { notice.value=message;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>{notice.value=''},3300) }
- function setArea(value: Area | null) { area.value=validArea(value)?{name:value.name,bbox:[...value.bbox]}:null;saveStored('geoai-v9-selected-area',area.value) }
+ function setArea(value: Area | null) { area.value=validArea(value)?{name:value.name,bbox:[...value.bbox]}:null;saveStored('geoai-selected-area:'+platformProject.value,area.value);if(platformProject.value==='local')saveStored('geoai-v9-selected-area',area.value) }
  function setTab(value: MapTab) { tab.value=tabs.includes(value)?value:'applications';saveStored('geoai-v11-panel-tab',tab.value) }
  function setDataTab(value:DataTab){dataTab.value=dataTabs.includes(value)?value:'uploads';saveStored('geoai-vue-data-tab',dataTab.value)}
  function showDialog(title:string,html:string,actions=''){overlay.value=null;dialog.value={title,html,actions}}
@@ -81,5 +83,5 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   finally{if(id===loadId)loading.value=false}
  }
  function dispose(){disposed=true;clearTimeout(noticeTimer);++loadId;bootstrapController?.abort();for(const key of resourceKeys)cancel(key)}
- return {view,tab,dataTab,setDataTab,ready,loading,error,sidebar,boot,datasets,analyses,algorithms,sources,tasks,resources,issues,area,notice,dialog,overlay,initialize,refreshResource,refreshDatasets,importDataset,setArea,setTab,toast,showDialog,dispose}
+ return {promptDraft,promptContext,promptFocus,view,tab,dataTab,setDataTab,ready,loading,error,sidebar,boot,datasets,analyses,algorithms,sources,tasks,resources,issues,area,notice,dialog,overlay,initialize,refreshResource,refreshDatasets,importDataset,setArea,setTab,toast,showDialog,dispose}
 })

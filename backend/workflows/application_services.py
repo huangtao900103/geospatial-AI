@@ -95,7 +95,7 @@ class ApplicationServices:
         except (ValueError,TypeError):raise GeoError('INVALID_APPLICATION_PERIOD','日期须为有效YYYY-MM-DD',422)
         if a>b or (b-a).days>183:raise GeoError('INVALID_APPLICATION_PERIOD','日期开始不能晚于结束，每窗口最多183天',422)
         return {'start':a.isoformat(),'end':b.isoformat()}
-    def prepare(self,body):
+    def prepare(self,body,allow_network=True):
         if not isinstance(body,dict) or set(body)-{'application_id','context','parameters','request_id'}:raise GeoError('INVALID_APPLICATION_RUN','专题运行字段不支持',400)
         from backend.analysis.cropland_services import product_profile
         app=self.get(body.get('application_id'));raw_context=body.get('context',{});raw_parameters=body.get('parameters',{})
@@ -188,7 +188,8 @@ class ApplicationServices:
         elif id=='crop_reference_analysis':
             context['source_id']=parameters['source_id']
             if parameters['analysis_scope']=='administrative':
-                self.store.crop_reference.prepare({'source_id':parameters['source_id'],'scope':'administrative','region':parameters.get('region')})
+                crop_input={'source_id':parameters['source_id'],'scope':'administrative','region':parameters.get('region')}
+                self.store.crop_reference.prepare(crop_input) if allow_network else self.store.crop_reference.prepare(crop_input,allow_network=False)
                 context['region']=parameters['region'];question='统计'+parameters['region']+'全域2024年水稻分布参考面积并上图'
             else:
                 if parameters.get('region'):raise GeoError('APPLICATION_SCOPE_CONFLICT','地图选区模式不同时接受行政地区名称',422)

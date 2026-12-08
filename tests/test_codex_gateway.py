@@ -67,6 +67,18 @@ if not request.get('incomplete'):
         self.code("CODEX_DISABLED", lambda: bridge.complete({}, SCHEMA))
         self.assertEqual(self.calls(), [])
 
+    def test_provider_usage_receipt_is_retained_without_fabricating_cache_counts(self):
+        result=self.gateway.complete({},SCHEMA)
+        usage=result['metadata']['usage']
+        self.assertEqual((usage['input_tokens'],usage['output_tokens'],usage['total_tokens']),(12,7,19))
+        self.assertIsNone(usage['cached_input_tokens'])
+        self.assertEqual(usage['receipt_status'],'partial')
+
+    def test_rejected_output_still_retains_provider_usage_receipt(self):
+        error=self.code('CODEX_INVALID_OUTPUT',lambda:self.gateway.complete({'raw_output':'not JSON'},SCHEMA))
+        self.assertEqual(error.metadata['usage']['total_tokens'],19)
+        self.assertTrue(error.metadata['request_sent'])
+
     def test_status_caches_only_coarse_authentication_without_account_or_secret(self):
         state = self.gateway.status()
         self.assertTrue(state["available"])
